@@ -30,10 +30,12 @@ export const CELL_STYLES = {
     'Maj3': { rgb: [1.0, 0.573, 0.169], label: 'M3', name: 'Maj3' },
     'carry_op': { rgb: [0.133, 0.722, 0.812], label: 'C', name: 'Carry' },
     'BUF': { rgb: [0.55, 0.6, 0.68], label: 'B', name: 'Buffer', scale: 0.5 },
-    'Mux2': { rgb: [0.15, 0.75, 0.45], label: 'Y', name: 'Mux2' }
+    'Mux2': { rgb: [0.15, 0.75, 0.45], label: 'Y', name: 'Mux2' },
+    'Hard': { rgb: [0.71, 0.76, 0.84], label: 'H', name: 'Hard tissue' },
+    'Muscle': { rgb: [0.94, 0.27, 0.36], label: 'M', name: 'Muscle' }
 };
 
-import { CELL_TYPES } from './compiler.js';
+import { CELL_TYPES, TISSUE_TYPES } from './compiler.js';
 
 export const TIMING_CONFIG = {
     pulseDuration: 0.35,      // seconds, width of signal pulse wave
@@ -319,6 +321,7 @@ export class LayoutRenderer {
                     float tActivate = timeData.x * u_tStep;
                     float prog = clamp(getPulseProgress(u_simTime, tActivate, TIMING_PULSE_DURATION), 0.0, 1.0);
                     float brightness = (u_simActive > 0.0) ? mixInitialFade(mix(0.5, 1.0, prog)) : (timeData.z > 0.0 ? timeData.z : 1.0);
+                    if (timeData.w >= 0.0) brightness *= mix(0.55, 1.2, timeData.w);
                     brightness *= depthFog(center);
                     
                     float screenRadius;
@@ -529,7 +532,7 @@ export class LayoutRenderer {
 }
 
 export function writeNodeSlot(buffer, index, x, y, r, opacity, rgb, delay, charCode,
-                              brightness, z = 0.0) {
+                              brightness, z = 0.0, signal = -1.0) {
     const offset = index * 12;
     buffer[offset] = x;
     buffer[offset + 1] = y;
@@ -542,7 +545,7 @@ export function writeNodeSlot(buffer, index, x, y, r, opacity, rgb, delay, charC
     buffer[offset + 8] = delay;
     buffer[offset + 9] = charCode;
     buffer[offset + 10] = brightness;
-    buffer[offset + 11] = 0.0;
+    buffer[offset + 11] = signal;
 }
 
 export function writeLinkSlot(buffer, index, p0x, p0y, p1x, p1y, tDriver, tTarget, isHighlighted, p0z = 0.0, p1z = 0.0) {
@@ -562,7 +565,7 @@ export function writeLinkSlot(buffer, index, p0x, p0y, p1x, p1y, tDriver, tTarge
 }
 
 export function packNodes(graph, layoutNodeR, smoothedX, smoothedY, activeCellId,
-                          activeDescendants, outBuffer, smoothedZ = null) {
+                          activeDescendants, outBuffer, smoothedZ = null, signalValues = null) {
     let count = 0;
     const active = graph.cell.active;
     for (let i = 0; i < graph.cell.count; i++) {
@@ -578,12 +581,19 @@ export function packNodes(graph, layoutNodeR, smoothedX, smoothedY, activeCellId
 
         let rgb = [0.216, 0.698, 0.302]; // default primitive green
         let charCode = 0.0;
-        if (graph.cell.type[i] === CELL_TYPES.INPUT) {
+        const type = graph.cell.type[i];
+        const tissueType = graph.cell.tissueType[i];
+        if (type === CELL_TYPES.INPUT) {
             rgb = [0.2, 0.604, 0.941];
             charCode = 73; // 'I'
-        } else if (graph.cell.type[i] === CELL_TYPES.OUTPUT) {
+        } else if (type === CELL_TYPES.OUTPUT) {
             rgb = [1.0, 0.42, 0.42];
             charCode = 79; // 'O'
+        } else if (type === CELL_TYPES.TISSUE) {
+            const style = tissueType === TISSUE_TYPES.HARD ?
+                CELL_STYLES.Hard : CELL_STYLES.Muscle;
+            rgb = style.rgb;
+            charCode = style.label.charCodeAt(0);
         } else if (isExpandable) {
             rgb = CELL_STYLES['__EXPANDABLE__'].rgb;
         } else {
@@ -597,8 +607,17 @@ export function packNodes(graph, layoutNodeR, smoothedX, smoothedY, activeCellId
         const opacity = isDimmed ? 0.15 : 1.0;
         const brightness = isDimmed ? 0.35 : 1.0;
         const z = smoothedZ ? smoothedZ[i] : 0.0;
+        let signal = -1.0;
+        if (signalValues && !(type === CELL_TYPES.TISSUE && tissueType === TISSUE_TYPES.HARD)) {
+            if (type === CELL_TYPES.OUTPUT) {
+                const inputNet = graph.pin.net[graph.cell.pinStart[i]];
+                if (inputNet >= 0) signal = signalValues[inputNet];
+            } else if (type !== CELL_TYPES.MORPHO && graph.cell.netStart[i] >= 0) {
+                signal = signalValues[graph.cell.netStart[i]];
+            }
+        }
         writeNodeSlot(outBuffer, count, smoothedX[i], smoothedY[i], pr, opacity, rgb,
-            graph.cell.lastTime[i] || 0.0, charCode, brightness, z);
+            graph.cell.lastTime[i] || 0.0, charCode, brightness, z, signal);
         count++;
     }
     return count;
@@ -659,6 +678,8 @@ export function createLegendOverlay(container, data, colorByDepth, hideLegend) {
                 usedLabels.add('__INPUTS__');
             } else if (data.cell.type[i] === CELL_TYPES.OUTPUT) {
                 usedLabels.add('__OUTPUTS__');
+            } else if (data.cell.type[i] === CELL_TYPES.TISSUE) {
+                usedLabels.add(data.cell.tissueType[i] === TISSUE_TYPES.HARD ? 'Hard' : 'Muscle');
             } else {
                 usedLabels.add(data.cell.name[i]);
             }

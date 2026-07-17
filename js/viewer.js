@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import { parse } from './parser.js';
-import { compileModule, CELL_TYPES } from './compiler.js';
+import { compileModule, evaluateSignals, CELL_TYPES, TISSUE_TYPES } from './compiler.js';
 import { Grower } from './grower.js';
 import { clamp } from './utils.js';
 import { marchingCubes, meshToOBJ } from './marching_cubes.js';
@@ -155,6 +155,8 @@ export class MorphoViewer {
         this.simTime = 0.0;
         this.tStep = options.tStep !== undefined ? options.tStep : TIMING_CONFIG.defaultTStep;
         this.maxDepth = 0.0;
+        this.inputValues = [];
+        this.signalValues = new Uint8Array(0);
 
         // Pan/Zoom State
         this.initPanX = options.panX || 0;
@@ -453,7 +455,8 @@ export class MorphoViewer {
             const typeCode = this.graph.cell.type[hoveredIdx];
             const typeName = typeCode === CELL_TYPES.INPUT ? 'INPUT' :
                              typeCode === CELL_TYPES.OUTPUT ? 'OUTPUT' :
-                             typeCode === CELL_TYPES.LUT ? 'LUT' : 'MORPHO';
+                             typeCode === CELL_TYPES.LUT ? 'LUT' :
+                             typeCode === CELL_TYPES.TISSUE ? 'TISSUE' : 'MORPHO';
             const parentIdx = this.graph.cell.parent[hoveredIdx];
 
             const inputCount = this.graph.cell.inputCount[hoveredIdx];
@@ -536,6 +539,25 @@ export class MorphoViewer {
                         <span>0x${lutValue.toString(16).toUpperCase()}</span>
                     </div>
                 `;
+            } else if (typeCode === CELL_TYPES.TISSUE) {
+                const tissueType = this.graph.cell.tissueType[hoveredIdx];
+                const tissueName = tissueType === TISSUE_TYPES.HARD ? 'Hard' : 'Muscle';
+                let state = 'Signal-independent';
+                if (tissueType === TISSUE_TYPES.MUSCLE) {
+                    const inputNet = this.graph.pin.net[pinStart];
+                    state = inputNet >= 0 && this.signalValues[inputNet] === 1 ?
+                        'Contracted (HI)' : 'Relaxed (LO)';
+                }
+                html += `
+                    <div class="tooltip-row">
+                        <span class="tooltip-label">Tissue</span>
+                        <span>${tissueName}</span>
+                    </div>
+                    <div class="tooltip-row">
+                        <span class="tooltip-label">State</span>
+                        <span>${state}</span>
+                    </div>
+                `;
             }
 
             this.tooltip.innerHTML = html;
@@ -568,6 +590,8 @@ export class MorphoViewer {
 
         this.graph = createRoot();
         this.grower = new Grower(this.graph, true);
+        this.inputValues = this.graph.inputSignature.map(width => new Uint8Array(width));
+        this._refreshSignals();
 
         this.smoothedX = new Float32Array(this.graph.cell.capacity);
         this.smoothedY = new Float32Array(this.graph.cell.capacity);
@@ -631,10 +655,48 @@ export class MorphoViewer {
         const firstIdx = this.graph.cell.count;
         const expanded = this.grower.expand(this.method);
         if (expanded) {
+            this._refreshSignals();
             this.needsTextureUpdate = true;
             this._notifyNewCells(firstIdx);
         }
         return expanded;
+    }
+
+    getLogicalInputs() {
+        if (!this.graph) return [];
+        return this.graph.inputNames.map((name, portIdx) => ({
+            name,
+            values: Array.from(this.inputValues[portIdx] || [])
+        }));
+    }
+
+    setInputValue(portIdx, bitIdx, value) {
+        const port = this.inputValues[portIdx];
+        if (!port || bitIdx < 0 || bitIdx >= port.length) return false;
+        port[bitIdx] = value ? 1 : 0;
+        this._refreshSignals();
+        this.needsTextureUpdate = true;
+        return true;
+    }
+
+    setInputPortValue(portIdx, value) {
+        const port = this.inputValues[portIdx];
+        if (!port) return false;
+        port.fill(value ? 1 : 0);
+        this._refreshSignals();
+        this.needsTextureUpdate = true;
+        return true;
+    }
+
+    setMuscleContraction(amount) {
+        if (!this.grower) return;
+        this.grower.layout.setMuscleContraction(amount);
+    }
+
+    _refreshSignals() {
+        if (!this.graph) return;
+        this.signalValues = evaluateSignals(this.graph, this.inputValues);
+        if (this.grower) this.grower.layout.setSignalValues(this.signalValues);
     }
 
     _notifyNewCells(startIdx) {
@@ -1097,7 +1159,8 @@ export class MorphoViewer {
             this.activeCellId,
             this.activeDescendants,
             this.nodesData,
-            zArr
+            zArr,
+            this.signalValues
         );
         this.glLinkCount = packLinks(
             this.graph,
@@ -1249,6 +1312,9 @@ export class MorphoViewer {
                 }
                 const prefix = type === CELL_TYPES.INPUT ? "in:" : "out:";
                 nodeLabel = `${prefix}${rootName}[${bitIdx}]`;
+            } else if (type === CELL_TYPES.TISSUE) {
+                nodeLabel = this.graph.cell.tissueType[i] === TISSUE_TYPES.HARD ?
+                    'Hard' : 'Muscle';
             }
 
             let labelIdx = labelToIdx.get(nodeLabel);

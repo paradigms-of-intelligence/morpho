@@ -20,11 +20,22 @@ import { HERO_DESIGNS } from './presets.js';
 
 const seen = new Set();
 const rootSignature = [];
-HERO_DESIGNS.forEach(item => {
-    const signatureStr = JSON.stringify(item.design);
+const demoDesigns = [
+    ...HERO_DESIGNS.map(item => item.design),
+    ['tissue_demo', [8, 8]],
+    ['tissue_tentacle', [1, 16]],
+    ['octopus', [8, 8]],
+    ['jellyfish', [12, 4, 8]],
+    ['muscle_grid', [8, 12]],
+    ['muscle_mesh', [8, 8]],
+    ['muscle_tube', [12, 8]],
+    ['skeletal_tree', [1, 16]]
+];
+demoDesigns.forEach(design => {
+    const signatureStr = JSON.stringify(design);
     if (!seen.has(signatureStr)) {
         seen.add(signatureStr);
-        rootSignature.push(item.design);
+        rootSignature.push(design);
     }
 });
 
@@ -38,6 +49,8 @@ const selectVisibility = document.getElementById('select-visibility');
 const btnAutoExpand = document.getElementById('btn-auto-expand');
 const rangeSpeed = document.getElementById('range-speed');
 const valSpeed = document.getElementById('val-speed');
+const rangeMuscleContraction = document.getElementById('range-muscle-contraction');
+const valMuscleContraction = document.getElementById('val-muscle-contraction');
 const stats = document.getElementById('stats');
 
 const codeEditor = document.getElementById('code-editor');
@@ -157,10 +170,43 @@ function initViewer(name, inputs) {
         viewer.code = code;
         viewer.setDesign(name, inputs);
     }
+    renderInputControls();
+    viewer.setMuscleContraction(parseInt(rangeMuscleContraction.value, 10) / 100);
     
     // Auto-start growth on compilation
     viewer.startAutoExpand(autoExpandSpeed);
     btnAutoExpand.textContent = "Pause Auto-Expand";
+}
+
+function renderInputControls() {
+    const container = document.getElementById('logic-input-controls');
+    container.innerHTML = "";
+    if (!viewer) return;
+
+    viewer.getLogicalInputs().forEach((port, portIdx) => {
+        const group = document.createElement('div');
+        group.className = 'logic-input-port';
+
+        const label = document.createElement('div');
+        label.className = 'logic-input-name';
+        label.textContent = `${port.name} (${port.values.length})`;
+        group.appendChild(label);
+
+        const high = port.values.every(Boolean);
+        const button = document.createElement('button');
+        button.className = `demo-btn logic-bit${high ? ' high' : ''}`;
+        button.textContent = high ? 'HI' : 'LO';
+        button.title = `Set every ${port.name} input ${high ? 'low' : 'high'}`;
+        button.onclick = () => {
+            const next = !button.classList.contains('high');
+            if (!viewer.setInputPortValue(portIdx, next)) return;
+            button.classList.toggle('high', next);
+            button.textContent = next ? 'HI' : 'LO';
+            button.title = `Set every ${port.name} input ${next ? 'low' : 'high'}`;
+        };
+        group.appendChild(button);
+        container.appendChild(group);
+    });
 }
 
 function addTreeDOMNode(i, name, parentIdx) {
@@ -273,6 +319,7 @@ function resetViewer() {
     cellDomElements = [];
     previousActive = new Uint8Array(0);
     viewer.reset();
+    renderInputControls();
     btnAutoExpand.textContent = "Play Auto-Expand";
     document.getElementById('btn-simulate').textContent = "Run Simulation";
 }
@@ -603,6 +650,12 @@ rangeSpeed.oninput = () => {
     if (viewer && viewer.isAutoExpanding) {
         viewer.autoExpandSpeed = autoExpandSpeed;
     }
+};
+
+rangeMuscleContraction.oninput = () => {
+    const percent = parseInt(rangeMuscleContraction.value, 10);
+    valMuscleContraction.textContent = `${percent}%`;
+    if (viewer) viewer.setMuscleContraction(percent / 100);
 };
 
 // Initial Load

@@ -13,6 +13,11 @@
 // limitations under the License.
 
 import { SoA, mulberry32, clamp } from './utils.js';
+import { CELL_TYPES, TISSUE_TYPES } from './compiler.js';
+
+const HARD_STIFFNESS = 1.5;
+const CONTRACTED_MUSCLE_STIFFNESS = 4.0;
+const MUSCLE_EASING = 0.12;
 
 let wasmInstance;
 try {
@@ -124,6 +129,9 @@ export class LayoutEngine {
         this.maxDist = maxDist;
         this.maxSpeed = maxSpeed;
         this.gravity = gravity;
+        this.signalValues = null;
+        this.muscleContraction = 0.9;
+        this.linkDistances = new Map();
 
         // When true, nodes are free to move in Z; otherwise the sim is pinned to the z=0 plane.
         this.is3D = false;
@@ -140,6 +148,82 @@ export class LayoutEngine {
         this.wasm.setLinearCompensation(false);
 
         this._updateGraph();
+    }
+
+    _isContractedMuscle(nodeIdx) {
+        const cell = this.graph.cell;
+        if (cell.type[nodeIdx] !== CELL_TYPES.TISSUE ||
+            cell.tissueType[nodeIdx] !== TISSUE_TYPES.MUSCLE ||
+            !this.signalValues) {
+            return false;
+        }
+        const inputNet = this.graph.pin.net[cell.pinStart[nodeIdx]];
+        return inputNet >= 0 && this.signalValues[inputNet] === 1;
+    }
+
+    _linkStiffness(srcNode, dstNode) {
+        const cell = this.graph.cell;
+        const srcHard = cell.type[srcNode] === CELL_TYPES.TISSUE &&
+            cell.tissueType[srcNode] === TISSUE_TYPES.HARD;
+        const dstHard = cell.type[dstNode] === CELL_TYPES.TISSUE &&
+            cell.tissueType[dstNode] === TISSUE_TYPES.HARD;
+        return srcHard || dstHard ? HARD_STIFFNESS : 1.0;
+    }
+
+    setSignalValues(values) {
+        this.signalValues = values;
+        for (let nodeIdx = 0; nodeIdx < this.graph.cell.count; nodeIdx++) {
+            if (this.graph.cell.active[nodeIdx] !== 1 ||
+                this.graph.cell.type[nodeIdx] !== CELL_TYPES.TISSUE) {
+                continue;
+            }
+            this.node.r[nodeIdx] = 0.55;
+        }
+    }
+
+    setMuscleContraction(amount) {
+        this.muscleContraction = clamp(amount, 0.0, 0.99);
+    }
+
+    _dampTissueVelocities() {
+        const cell = this.graph.cell;
+        for (let p = 0; p < this.activeCount; p++) {
+            const nodeIdx = this.particleToNode[p];
+            const tissueType = cell.tissueType[nodeIdx];
+            const damping = tissueType === TISSUE_TYPES.HARD ? 0.72 :
+                this._isContractedMuscle(nodeIdx) ? 0.78 : 1.0;
+            if (damping === 1.0) continue;
+            this.vel[p * 3] *= damping;
+            this.vel[p * 3 + 1] *= damping;
+            this.vel[p * 3 + 2] *= damping;
+        }
+    }
+
+    _contractMuscleLinks(links, linkN, distances, limits) {
+        for (let i = 0; i < linkN; i++) {
+            if (limits[i] <= 0.25) continue;
+            const src = links[i * 2];
+            const dst = links[i * 2 + 1];
+            const si = src * 3;
+            const di = dst * 3;
+            const dx = this.pos[di] - this.pos[si];
+            const dy = this.pos[di + 1] - this.pos[si + 1];
+            const dz = this.pos[di + 2] - this.pos[si + 2];
+            const length = Math.hypot(dx, dy, dz);
+            const excess = length - distances[i];
+            if (excess <= 0 || length < 1e-6) continue;
+
+            const correction = excess * 0.35 / length;
+            const cx = dx * correction;
+            const cy = dy * correction;
+            const cz = dz * correction;
+            this.pos[si] += cx;
+            this.pos[si + 1] += cy;
+            this.pos[si + 2] += cz;
+            this.pos[di] -= cx;
+            this.pos[di + 1] -= cy;
+            this.pos[di + 2] -= cz;
+        }
     }
 
     _updateGraph() {
@@ -209,6 +293,7 @@ export class LayoutEngine {
         if (this.activeCount === 0) return;
 
         const active = graph.cell.active;
+        this.setSignalValues(this.signalValues);
 
         // 1. Build flat links array from graph pins (deduplicated between cell pairs)
         const linksSet = new Set();
@@ -247,12 +332,30 @@ export class LayoutEngine {
         this.wasm.links.set(links);
         
         const weights = this.wasm.link_weights;
+        const distances = this.wasm.link_distances;
+        const limits = this.wasm.link_limits;
+        const nextLinkDistances = new Map();
         for (let i = 0; i < linkN; i++) {
             const src = links[i * 2];
             const dst = links[i * 2 + 1];
             const sumDegrees = degrees[src] + degrees[dst];
-            weights[i] = sumDegrees > 0 ? (1.0 / sumDegrees) : 1.0;
+            const srcNode = this.particleToNode[src];
+            const dstNode = this.particleToNode[dst];
+            const baseWeight = sumDegrees > 0 ? (1.0 / sumDegrees) : 1.0;
+            const contracted = this._isContractedMuscle(srcNode) ||
+                this._isContractedMuscle(dstNode);
+            const muscleStiffness = contracted ? CONTRACTED_MUSCLE_STIFFNESS : 1.0;
+            weights[i] = baseWeight * this._linkStiffness(srcNode, dstNode) * muscleStiffness;
+            limits[i] = contracted ? 1.0 : 0.25;
+            const key = srcNode < dstNode ? `${srcNode}:${dstNode}` : `${dstNode}:${srcNode}`;
+            const target = this.linkDistance *
+                (contracted ? 1.0 - this.muscleContraction : 1.0);
+            const previous = this.linkDistances.get(key) ?? this.linkDistance;
+            const distance = previous + (target - previous) * MUSCLE_EASING;
+            distances[i] = distance;
+            nextLinkDistances.set(key, distance);
         }
+        this.linkDistances = nextLinkDistances;
 
         this.pointN = this.activeCount;
 
@@ -297,6 +400,8 @@ export class LayoutEngine {
             }
 
             this.wasm.updateNodes(this.pointN, f);
+            this._contractMuscleLinks(links, linkN, distances, limits);
+            this._dampTissueVelocities();
         }
 
         // 4. Sync positions & velocities back to JS node arrays
