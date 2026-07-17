@@ -30,7 +30,14 @@ export const CELL_TYPES = {
     INPUT: 1,
     OUTPUT: 2,
     LUT: 3,
-    MORPHO: 4
+    MORPHO: 4,
+    TISSUE: 5
+};
+
+export const TISSUE_TYPES = {
+    NONE: 0,
+    HARD: 1,
+    MUSCLE: 2
 };
 
 
@@ -43,12 +50,14 @@ export const CELL_TYPES = {
 const CELL_SCHEMA = {
     // 1 if active, 0 if deleted
     active: [Uint8Array, 0],
-    // Cell type: INPUT, OUTPUT, LUT, MORPHO
+    // Cell type: INPUT, OUTPUT, LUT, MORPHO, TISSUE
     type: [Uint8Array, 0],
     // Truth table value, 0 represents hierarchical complex cell
     lutValue: [Uint32Array, 0],
     // Arity (input port count) of this cell if it is a LUT, otherwise 0
     lutArity: [Uint8Array, 0],
+    // Mechanical behavior for TISSUE cells; see TISSUE_TYPES
+    tissueType: [Uint8Array, TISSUE_TYPES.NONE],
     // Index of parent cell, or -1
     parent: [Int32Array, -1],
     // Start index of inputs in the global input-only pins array.
@@ -251,7 +260,7 @@ class CompiledGraph {
     getCellEstimateSize(cellIdx) {
         const t = this.cell.type[cellIdx];
         const outputCount = this.cell.outputCount[cellIdx];
-        if (t === CELL_TYPES.LUT || t === CELL_TYPES.INPUT) {
+        if (t === CELL_TYPES.LUT || t === CELL_TYPES.INPUT || t === CELL_TYPES.TISSUE) {
             return outputCount;
         } else if (t === CELL_TYPES.OUTPUT) {
             return this.cell.inputCount[cellIdx] * 2; // boost output node expansion
@@ -429,11 +438,12 @@ class CompiledGraph {
      * @param {number[][]} inputNets - inputNets[port][wire] = netIdx.
      * @param {number[]} outputSignature - Width of each output port.
      * @param {Object} [opts] - Optional cell metadata:
-     *   lut {value, arity} - LUT properties; def - template CompiledGraph of a MORPHO cell;
-     *   parent - parent cell index.
+     *   lut {value, arity} - LUT properties; tissueType - mechanical behavior;
+     *   def - template CompiledGraph of a MORPHO cell; parent - parent cell index.
      * @returns {number[][]} The allocated output net indices for each port & wire of the cell.
      */
-    pushCell(name, inputNets, outputSignature, type, { lut = null, def = null, parent = -1 } = {}) {
+    pushCell(name, inputNets, outputSignature, type,
+             { lut = null, tissueType = TISSUE_TYPES.NONE, def = null, parent = -1 } = {}) {
         const isLut = lut !== null;
         const cellIdx = this.cell.alloc(1);
 
@@ -442,6 +452,7 @@ class CompiledGraph {
         this.cell.name[cellIdx] = name;
         this.cell.lutValue[cellIdx] = isLut ? lut.value : 0;
         this.cell.lutArity[cellIdx] = isLut ? lut.arity : 0;
+        this.cell.tissueType[cellIdx] = tissueType;
         this.cell.def[cellIdx] = def;
         this.cell.parent[cellIdx] = parent;
 
@@ -480,6 +491,16 @@ class CompiledGraph {
         return this.cell.type[idx] === CELL_TYPES.LUT;
     }
 
+    isTissue(idx) {
+        return this.cell.type[idx] === CELL_TYPES.TISSUE;
+    }
+
+    getCellArity(idx) {
+        if (this.isLut(idx)) return this.cell.lutArity[idx];
+        if (this.isTissue(idx)) return 1;
+        return 0;
+    }
+
     _getHighFanoutNets(cellIdx) {
         if (this.maxFanout === null) return [];
         const netStart = this.cell.netStart[cellIdx];
@@ -510,7 +531,7 @@ class CompiledGraph {
     isExpandable(idx) {
         if (this.cell.active[idx] === 0) return false;
         const t = this.cell.type[idx];
-        if (t === CELL_TYPES.INPUT || t === CELL_TYPES.LUT) {
+        if (t === CELL_TYPES.INPUT || t === CELL_TYPES.LUT || t === CELL_TYPES.TISSUE) {
             if (this.cell.outputCount[idx] > 1) return true;
         }
         if (t === CELL_TYPES.OUTPUT) {
@@ -699,6 +720,7 @@ class CompiledGraph {
         this.cell.name[c] = srcGraph.cell.name[srcCellIdx];
         this.cell.lutValue[c] = srcGraph.cell.lutValue[srcCellIdx];
         this.cell.lutArity[c] = srcGraph.cell.lutArity[srcCellIdx];
+        this.cell.tissueType[c] = srcGraph.cell.tissueType[srcCellIdx];
         this.cell.def[c] = srcGraph.cell.def[srcCellIdx];
         this.cell.parent[c] = parentCellIdx;
         return c;
@@ -765,7 +787,7 @@ class CompiledGraph {
             arity = 1;
         } else {
             S = this.cell.outputCount[cellIdx];
-            arity = this.cell.lutArity[cellIdx];
+            arity = this.getCellArity(cellIdx);
         }
         
         if (S <= 1) return false;
@@ -946,6 +968,86 @@ class CompiledGraph {
     }
 }
 
+function evaluateSignals(graph, inputValues = []) {
+    const values = new Uint8Array(graph.net.count);
+    values[1] = 1;
+
+    graph.inputs.forEach((nets, portIdx) => {
+        const portValues = inputValues[portIdx] || [];
+        for (let bitIdx = 0; bitIdx < nets.length; bitIdx++) {
+            values[nets[bitIdx]] = portValues[bitIdx] ? 1 : 0;
+        }
+    });
+
+    const active = graph.cell.active;
+    const count = graph.cell.count;
+    const indegree = new Int32Array(count);
+    const queue = new Int32Array(count);
+    let head = 0;
+    let tail = 0;
+
+    for (let cellIdx = 0; cellIdx < count; cellIdx++) {
+        if (active[cellIdx] !== 1 || graph.cell.type[cellIdx] === CELL_TYPES.INPUT) continue;
+        const pinStart = graph.cell.pinStart[cellIdx];
+        const inputCount = graph.cell.inputCount[cellIdx];
+        for (let i = 0; i < inputCount; i++) {
+            const netIdx = graph.pin.net[pinStart + i];
+            const driver = netIdx >= 2 ? graph.net.driverCell[netIdx] : -1;
+            if (driver !== -1 && active[driver] === 1 &&
+                graph.cell.type[driver] !== CELL_TYPES.INPUT) {
+                indegree[cellIdx]++;
+            }
+        }
+        if (indegree[cellIdx] === 0) queue[tail++] = cellIdx;
+    }
+
+    while (head < tail) {
+        const cellIdx = queue[head++];
+        const type = graph.cell.type[cellIdx];
+        const pinStart = graph.cell.pinStart[cellIdx];
+        const netStart = graph.cell.netStart[cellIdx];
+        const outputCount = graph.cell.outputCount[cellIdx];
+
+        if (type === CELL_TYPES.LUT) {
+            const arity = graph.cell.lutArity[cellIdx];
+            const lut = graph.cell.lutValue[cellIdx];
+            for (let slot = 0; slot < outputCount; slot++) {
+                const outNet = netStart + slot;
+                if (graph.net.driverCell[outNet] !== cellIdx) continue;
+                let address = 0;
+                for (let port = 0; port < arity; port++) {
+                    const inputNet = graph.pin.net[pinStart + slot * arity + port];
+                    address |= (inputNet >= 0 ? values[inputNet] : 0) << port;
+                }
+                values[outNet] = (lut >> address) & 1;
+            }
+        } else if (type === CELL_TYPES.TISSUE) {
+            for (let slot = 0; slot < outputCount; slot++) {
+                const inputNet = graph.pin.net[pinStart + slot];
+                values[netStart + slot] = inputNet >= 0 ? values[inputNet] : 0;
+            }
+        }
+
+        for (let slot = 0; slot < outputCount; slot++) {
+            const netIdx = netStart + slot;
+            if (graph.net.driverCell[netIdx] !== cellIdx) continue;
+            let pinIdx = graph.net.firstDstPin[netIdx];
+            if (pinIdx === -1) continue;
+            const firstPin = pinIdx;
+            do {
+                const consumer = graph.pin.cell[pinIdx];
+                if (active[consumer] === 1 && graph.cell.type[consumer] !== CELL_TYPES.INPUT &&
+                    --indegree[consumer] === 0) {
+                    queue[tail++] = consumer;
+                }
+                pinIdx = graph.pin.nextDst[pinIdx];
+            } while (pinIdx !== firstPin);
+        }
+    }
+
+    return values;
+}
+
 const CONSTANTS = { ZERO: [0], ONE: [1], VOID: [] };
 
 function resolveArgNets(arg, varNets) {
@@ -970,6 +1072,14 @@ function materializeLut(graph, op, inputs, lutDef) {
     return graph.pushCell(op, broadcastedInputs, [w], CELL_TYPES.LUT, {
         lut: { value: lutDef.value, arity: inputs.length }
     });
+}
+
+function materializeTissue(graph, op, inputs, tissueType) {
+    if (inputs.length !== 1) {
+        throw new Error(`${op} tissue expects exactly one input`);
+    }
+    if (inputs[0].length === 0) return null;
+    return graph.pushCell(op, inputs, [inputs[0].length], CELL_TYPES.TISSUE, { tissueType });
 }
 
 function materializeCell(graph, op, inputs, context) {
@@ -1001,6 +1111,9 @@ function processSSAInstruction(graph, inst, context, varNets) {
 
     const inputs = inst.args.map(resolve);
     if (context.lutMap.has(op)) return materializeLut(graph, op, inputs, context.lutMap.get(op));
+    if (context.tissueMap.has(op)) {
+        return materializeTissue(graph, op, inputs, context.tissueMap.get(op));
+    }
 
     const targetOp = context.cellOverrides?.[op] || op;
     if (context.cellMap.has(targetOp)) {
@@ -1096,6 +1209,7 @@ function compileModule(parsedModule, rootName, rootInputSignature,
     const rootCompiled = materialize(rootName, rootInputSignature, {
         cellMap: new Map(parsedModule.cells.map(c => [c.name, c])),
         lutMap: new Map(parsedModule.luts.map(l => [l.name, l])),
+        tissueMap: new Map((parsedModule.tissues || []).map(t => [t.name, TISSUE_TYPES[t.kind]])),
         registry,
         optimize, maxFanout
     });
@@ -1115,4 +1229,4 @@ function compileModule(parsedModule, rootName, rootInputSignature,
     return { registry, createRoot };
 }
 
-export { CompiledGraph, compileModule, PRIMITIVES };
+export { CompiledGraph, compileModule, evaluateSignals, PRIMITIVES };

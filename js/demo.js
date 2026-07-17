@@ -20,11 +20,22 @@ import { HERO_DESIGNS } from './presets.js';
 
 const seen = new Set();
 const rootSignature = [];
-HERO_DESIGNS.forEach(item => {
-    const signatureStr = JSON.stringify(item.design);
+const demoDesigns = [
+    ...HERO_DESIGNS.map(item => item.design),
+    ['tissue_demo', [8, 8]],
+    ['tissue_tentacle', [1, 16]],
+    ['octopus', [8, 8]],
+    ['jellyfish', [12, 4, 8]],
+    ['muscle_grid', [8, 12]],
+    ['muscle_mesh', [8, 8]],
+    ['muscle_tube', [12, 8]],
+    ['skeletal_tree', [1, 16]]
+];
+demoDesigns.forEach(design => {
+    const signatureStr = JSON.stringify(design);
     if (!seen.has(signatureStr)) {
         seen.add(signatureStr);
-        rootSignature.push(item.design);
+        rootSignature.push(design);
     }
 });
 
@@ -38,6 +49,8 @@ const selectVisibility = document.getElementById('select-visibility');
 const btnAutoExpand = document.getElementById('btn-auto-expand');
 const rangeSpeed = document.getElementById('range-speed');
 const valSpeed = document.getElementById('val-speed');
+const rangeMuscleContraction = document.getElementById('range-muscle-contraction');
+const valMuscleContraction = document.getElementById('val-muscle-contraction');
 const stats = document.getElementById('stats');
 
 const codeEditor = document.getElementById('code-editor');
@@ -157,10 +170,43 @@ function initViewer(name, inputs) {
         viewer.code = code;
         viewer.setDesign(name, inputs);
     }
+    renderInputControls();
+    viewer.setMuscleContraction(parseInt(rangeMuscleContraction.value, 10) / 100);
     
     // Auto-start growth on compilation
     viewer.startAutoExpand(autoExpandSpeed);
     btnAutoExpand.textContent = "Pause Auto-Expand";
+}
+
+function renderInputControls() {
+    const container = document.getElementById('logic-input-controls');
+    container.innerHTML = "";
+    if (!viewer) return;
+
+    viewer.getLogicalInputs().forEach((port, portIdx) => {
+        const group = document.createElement('div');
+        group.className = 'logic-input-port';
+
+        const label = document.createElement('div');
+        label.className = 'logic-input-name';
+        label.textContent = `${port.name} (${port.values.length})`;
+        group.appendChild(label);
+
+        const high = port.values.every(Boolean);
+        const button = document.createElement('button');
+        button.className = `demo-btn logic-bit${high ? ' high' : ''}`;
+        button.textContent = high ? 'HI' : 'LO';
+        button.title = `Set every ${port.name} input ${high ? 'low' : 'high'}`;
+        button.onclick = () => {
+            const next = !button.classList.contains('high');
+            if (!viewer.setInputPortValue(portIdx, next)) return;
+            button.classList.toggle('high', next);
+            button.textContent = next ? 'HI' : 'LO';
+            button.title = `Set every ${port.name} input ${next ? 'low' : 'high'}`;
+        };
+        group.appendChild(button);
+        container.appendChild(group);
+    });
 }
 
 function addTreeDOMNode(i, name, parentIdx) {
@@ -273,6 +319,7 @@ function resetViewer() {
     cellDomElements = [];
     previousActive = new Uint8Array(0);
     viewer.reset();
+    renderInputControls();
     btnAutoExpand.textContent = "Play Auto-Expand";
     document.getElementById('btn-simulate').textContent = "Run Simulation";
 }
@@ -307,6 +354,100 @@ document.getElementById('btn-toggle').onclick = () => {
 
 document.getElementById('btn-reset').onclick = () => {
     resetViewer();
+};
+
+document.getElementById('btn-3d').onclick = () => {
+    if (!viewer) return;
+    viewer.set3D(!viewer.is3D);
+    document.getElementById('btn-3d').textContent = viewer.is3D ? "2D" : "3D";
+};
+
+const chkSurface = document.getElementById('chk-surface');
+const selectSurfaceStrategy = document.getElementById('select-surface-strategy');
+const rangeSurfaceDist = document.getElementById('range-surface-dist');
+const valSurfaceDist = document.getElementById('val-surface-dist');
+const rangeSurfaceOpacity = document.getElementById('range-surface-opacity');
+const valSurfaceOpacity = document.getElementById('val-surface-opacity');
+const rangeLoftBridge = document.getElementById('range-loft-bridge');
+const valLoftBridge = document.getElementById('val-loft-bridge');
+
+chkSurface.onchange = () => {
+    if (!viewer) return;
+    viewer.setSurface(chkSurface.checked);
+    // Enabling the volumetric surface forces 3D; keep the button label in sync.
+    document.getElementById('btn-3d').textContent = viewer.is3D ? "2D" : "3D";
+};
+
+// Distance, snapshot and mesh resolution only apply to the SDF strategy;
+// bridging only to the loft.
+function syncSurfaceStrategyControls() {
+    const isSdf = selectSurfaceStrategy.value === 'sdf';
+    rangeSurfaceDist.disabled = !isSdf;
+    document.getElementById('btn-surface-bake').disabled = !isSdf;
+    document.getElementById('num-surface-res').disabled = !isSdf;
+    rangeLoftBridge.disabled = isSdf;
+}
+
+selectSurfaceStrategy.onchange = () => {
+    syncSurfaceStrategyControls();
+    if (viewer) viewer.setSurfaceStrategy(selectSurfaceStrategy.value);
+};
+syncSurfaceStrategyControls();
+
+rangeSurfaceDist.oninput = () => {
+    valSurfaceDist.textContent = parseFloat(rangeSurfaceDist.value).toFixed(1);
+    if (viewer) viewer.surfaceDistance = parseFloat(rangeSurfaceDist.value);
+};
+
+rangeSurfaceOpacity.oninput = () => {
+    valSurfaceOpacity.textContent = parseFloat(rangeSurfaceOpacity.value).toFixed(2);
+    if (viewer) viewer.surfaceOpacity = parseFloat(rangeSurfaceOpacity.value);
+};
+
+rangeLoftBridge.oninput = () => {
+    valLoftBridge.textContent = rangeLoftBridge.value;
+    if (viewer) {
+        viewer.loftBridging = parseInt(rangeLoftBridge.value, 10);
+        viewer.needsTextureUpdate = true; // rebuild the loft even when paused
+    }
+};
+
+document.getElementById('btn-surface-bake').onclick = () => {
+    if (viewer) viewer.bakeSurface();
+};
+
+const btnSurfaceExport = document.getElementById('btn-surface-export');
+btnSurfaceExport.onclick = () => {
+    if (!viewer) return;
+    const res = parseInt(document.getElementById('num-surface-res').value, 10) || 96;
+    const label = btnSurfaceExport.textContent;
+    btnSurfaceExport.disabled = true;
+    btnSurfaceExport.textContent = 'Meshing…';
+    // Defer so the button state repaints before the (possibly heavy) extraction.
+    requestAnimationFrame(() => {
+        try {
+            const result = viewer.exportSurfaceMesh(res);
+            if (!result || result.triangleCount === 0) {
+                alert('No surface to export. Enable the surface and let the graph settle first.');
+                return;
+            }
+            const blob = new Blob([result.obj], { type: 'model/obj;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            const variant = viewer.surfaceStrategy === 'loft'
+                ? 'loft'
+                : `surface_d${viewer.surfaceDistance}_r${result.resolution}`;
+            link.download = `${viewer.designName}_${viewer.designInputs.join('x')}_${variant}.obj`;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            URL.revokeObjectURL(url);
+        } finally {
+            btnSurfaceExport.disabled = false;
+            btnSurfaceExport.textContent = label;
+        }
+    });
 };
 
 
@@ -509,6 +650,12 @@ rangeSpeed.oninput = () => {
     if (viewer && viewer.isAutoExpanding) {
         viewer.autoExpandSpeed = autoExpandSpeed;
     }
+};
+
+rangeMuscleContraction.oninput = () => {
+    const percent = parseInt(rangeMuscleContraction.value, 10);
+    valMuscleContraction.textContent = `${percent}%`;
+    if (viewer) viewer.setMuscleContraction(percent / 100);
 };
 
 // Initial Load

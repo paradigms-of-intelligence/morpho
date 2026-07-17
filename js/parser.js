@@ -62,6 +62,7 @@ function parse(code) {
     };
 
     const luts = [];
+    const tissues = [];
     const cells = [];
     let tmpCounter = 0;
     let currentCell = null;
@@ -162,15 +163,27 @@ function parse(code) {
         consume('OP', '=');
 
         if (!currentCell) {
-            consume('IDENT', 'LUT');
+            const declaration = consume('IDENT');
             consume('OP', '(');
-            const arityStr = consume('NUM');
-            consume('OP', ',');
-            const valStr = consume('NUM');
-            const val = getNumericValue(valStr);
-            consume('OP', ')');
-            luts.push({ name: targets[0], arity: parseInt(arityStr, 10), value: val });
-            return;
+            if (declaration === 'LUT') {
+                const arityStr = consume('NUM');
+                consume('OP', ',');
+                const val = getNumericValue(consume('NUM'));
+                consume('OP', ')');
+                luts.push({ name: targets[0], arity: parseInt(arityStr, 10), value: val });
+                return;
+            }
+            if (declaration === 'TISSUE') {
+                const kindToken = peek();
+                const kind = consume('IDENT');
+                if (kind !== 'HARD' && kind !== 'MUSCLE') {
+                    throw syntaxError(`Syntax Error: Unknown tissue kind '${kind}' at line ${kindToken[2]}`, kindToken[2]);
+                }
+                consume('OP', ')');
+                tissues.push({ name: targets[0], kind });
+                return;
+            }
+            throw syntaxError(`Syntax Error: Unknown declaration '${declaration}' at line ${peek()[2]}`, peek()[2]);
         }
 
         parseExpr(targets);
@@ -184,7 +197,7 @@ function parse(code) {
         }
     }
 
-    return { luts, cells };
+    return { luts, tissues, cells };
 }
 
 function formatSSA(ast) {
@@ -196,6 +209,11 @@ function formatSSA(ast) {
             return `  ${lut.name} = LUT(${lut.arity}, 0b${binStr}) [Dec: ${lut.value}, Hex: 0x${lut.value.toString(16).toUpperCase()}]`;
         }).join("\n") + "\n\n";
 
+    const tissuesPart = (!ast.tissues || ast.tissues.length === 0) ? "" :
+        "Tissues:\n" + ast.tissues.map(tissue =>
+            `  ${tissue.name} = TISSUE(${tissue.kind})`
+        ).join("\n") + "\n\n";
+
     const cellsPart = (!ast.cells || ast.cells.length === 0) ? "" :
         "Cells & SSA:\n" + ast.cells.map(c => {
             const fallbackStr = c.fallback ? `(fallback=${c.fallback})` : "";
@@ -205,7 +223,7 @@ function formatSSA(ast) {
             return `@morpho${fallbackStr}\ndef ${c.name}(${c.inputs.join(", ")}):\n${ssaLines ? ssaLines + "\n" : ""}    return ${c.outputs.join(", ")}`;
         }).join("\n\n") + "\n";
 
-    return lutsPart + cellsPart;
+    return lutsPart + tissuesPart + cellsPart;
 }
 
 export {

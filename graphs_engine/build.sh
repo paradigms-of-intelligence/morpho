@@ -12,8 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-#clear
-# -mcpu bleeding_edge
-FLAGS="-target wasm32-freestanding -DWASM -fno-entry -mcpu bleeding_edge --stack 65536 -O ReleaseSmall"
-zig build-exe src/main.c $FLAGS
+set -e
+
+if command -v clang >/dev/null 2>&1 && clang --target=wasm32-freestanding -DWASM \
+    -nostdlib -O3 -msimd128 -Wl,--no-entry -Wl,--strip-all \
+    -o main.wasm src/main.c; then
+    :
+else
+    FLAGS="-target wasm32-freestanding -DWASM -fno-entry -mcpu bleeding_edge --stack 65536 -O ReleaseSmall"
+    zig build-exe src/main.c $FLAGS
+fi
 ls -lh *.wasm

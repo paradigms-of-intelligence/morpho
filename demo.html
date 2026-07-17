@@ -35,6 +35,7 @@
                     <button id="btn-expand" title="Step Layout" class="demo-btn">Step</button>
                     <button id="btn-toggle" title="Pause/Resume Layout" class="demo-btn">Pause</button>
                     <button id="btn-reset" title="Reset Layout" class="demo-btn">Reset</button>
+                    <button id="btn-3d" title="Toggle 2D / 3D layout" class="demo-btn">3D</button>
                 </div>
 
                 <div class="demo-row">
@@ -58,6 +59,51 @@
                             <option value="nodes">Nodes</option>
                             <option value="wires">Wires</option>
                         </select>
+                    </div>
+                </div>
+
+                <div class="demo-group demo-group-column">
+                    <div class="demo-row">
+                        <label for="chk-surface">Surface:</label>
+                        <input type="checkbox" id="chk-surface">
+                        <button id="btn-surface-bake" title="Re-snapshot the SDF from the current layout" class="demo-btn">Snapshot</button>
+                    </div>
+                    <div class="demo-row">
+                        <label for="select-surface-strategy">Strategy:</label>
+                        <select id="select-surface-strategy" class="demo-select">
+                            <option value="sdf" selected>Edge distance (SDF)</option>
+                            <option value="loft">Propagation loft</option>
+                        </select>
+                    </div>
+                    <div class="demo-row">
+                        <label for="range-surface-dist">Distance:</label>
+                        <input type="range" id="range-surface-dist" class="demo-range" min="0.4" max="8" step="0.1" value="2">
+                        <span id="val-surface-dist">2.0</span>
+                    </div>
+                    <div class="demo-row">
+                        <label for="range-loft-bridge" title="Hole-patching threshold: how far apart branches may drift and still be bridged (1 = fans only)">Bridging:</label>
+                        <input type="range" id="range-loft-bridge" class="demo-range" min="1" max="16" step="1" value="4">
+                        <span id="val-loft-bridge">4</span>
+                    </div>
+                    <div class="demo-row">
+                        <label for="range-surface-opacity">Opacity:</label>
+                        <input type="range" id="range-surface-opacity" class="demo-range" min="0.05" max="1" step="0.05" value="0.5">
+                        <span id="val-surface-opacity">0.50</span>
+                    </div>
+                    <div class="demo-row">
+                        <label for="num-surface-res">Mesh res:</label>
+                        <input type="number" id="num-surface-res" min="16" max="512" step="8" value="96" style="width: 4.5em;">
+                        <button id="btn-surface-export" title="Extract a marching-cubes mesh of the surface and download as .obj" class="demo-btn">Export .obj</button>
+                    </div>
+                </div>
+
+                <div id="logic-input-section" class="demo-group demo-group-column">
+                    <div class="demo-section-title">Logical Inputs</div>
+                    <div id="logic-input-controls"></div>
+                    <div class="demo-row">
+                        <label for="range-muscle-contraction">Muscle contraction:</label>
+                        <input type="range" id="range-muscle-contraction" class="demo-range" min="0" max="99" step="1" value="90">
+                        <span id="val-muscle-contraction">90%</span>
                     </div>
                 </div>
 

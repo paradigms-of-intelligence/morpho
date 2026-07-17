@@ -195,7 +195,7 @@ export function renderLayout(container, data, options = {}) {
         writeNodeSlot(staticNodesBuffer, i, x[i], y[i], r, 1.0, rgb, depth[i], charCode, 1.0);
     }
 
-    const linkRows = Math.ceil((linkCount * 2) / 256);
+    const linkRows = Math.ceil((linkCount * 3) / 256);
     const linkRowsPadded = Math.ceil(linkRows / 16) * 16;
     const staticLinksBuffer = new Float32Array(256 * linkRowsPadded * 4);
 

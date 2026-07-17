@@ -13,7 +13,13 @@
 // limitations under the License.
 
 import { parse } from '../js/parser.js';
-import { compileModule, CompiledGraph, CELL_TYPES } from '../js/compiler.js';
+import {
+    compileModule,
+    CompiledGraph,
+    evaluateSignals,
+    CELL_TYPES,
+    TISSUE_TYPES
+} from '../js/compiler.js';
 import { optimizeLUT } from '../js/primitives.js';
 import { Grower } from '../js/grower.js';
 import { loadMorphoCode } from '../js/utils.js';
@@ -223,6 +229,146 @@ runTest("LUT Optimizations (optimizeLUT unit tests)", () => {
     assert.deepStrictEqual(optimizeLUT(0b1000, [5, -1]), [0, 0]);
     // Or(a, -1) -> Buffer(a)
     assert.deepStrictEqual(optimizeLUT(0b1110, [5, -1]), [5, 0]);
+});
+
+runTest("Signal-driven tissue compilation and evaluation", () => {
+    const tissueCode = `
+    Xor = LUT(2, 0b0110)
+    Hard = TISSUE(HARD)
+    Muscle = TISSUE(MUSCLE)
+
+    @morpho
+    def tissue_test(a, b):
+        signal = Xor(a, b)
+        frame = Hard(signal)
+        actuator = Muscle(frame)
+        return actuator
+    `;
+    const ast = parse(tissueCode);
+    assert.deepStrictEqual(ast.tissues, [
+        { name: 'Hard', kind: 'HARD' },
+        { name: 'Muscle', kind: 'MUSCLE' }
+    ]);
+
+    const { registry, createRoot } = compileModule(ast, 'tissue_test', [4, 4], true);
+    const graph = createRoot();
+    runFullExpansion(graph, registry, true);
+
+    const activeTissues = [];
+    for (let i = 0; i < graph.cell.count; i++) {
+        if (graph.cell.active[i] === 1 && graph.cell.type[i] === CELL_TYPES.TISSUE) {
+            activeTissues.push(i);
+            assert.strictEqual(graph.cell.outputCount[i], 1);
+            assert.strictEqual(graph.cell.inputCount[i], 1);
+        }
+    }
+    assert.strictEqual(activeTissues.length, 8);
+    assert.strictEqual(activeTissues.filter(i =>
+        graph.cell.tissueType[i] === TISSUE_TYPES.HARD).length, 4);
+    assert.strictEqual(activeTissues.filter(i =>
+        graph.cell.tissueType[i] === TISSUE_TYPES.MUSCLE).length, 4);
+
+    const values = evaluateSignals(graph, [
+        Uint8Array.from([0, 1, 0, 1]),
+        Uint8Array.from([0, 0, 1, 1])
+    ]);
+    assert.deepStrictEqual(graph.outputs[0].map(net => values[net]), [0, 1, 1, 0]);
+
+    for (const cellIdx of activeTissues) {
+        const inputNet = graph.pin.net[graph.cell.pinStart[cellIdx]];
+        const outputNet = graph.cell.netStart[cellIdx];
+        assert.strictEqual(values[outputNet], values[inputNet]);
+        assert.strictEqual(graph.isExpandable(cellIdx), false);
+    }
+
+    const grower = new Grower(graph, true);
+    grower.layout.setMuscleContraction(0.4);
+    assert.strictEqual(grower.layout.muscleContraction, 0.4);
+    grower.layout.setSignalValues(values);
+    grower.relaxLayout(1);
+
+    const distances = grower.layout.wasm.link_distances;
+    let linkCount = 0;
+    while (linkCount < distances.length && distances[linkCount] > 0) linkCount++;
+    assert.ok(linkCount > 0);
+
+    const links = grower.layout.wasm.links;
+    const weights = grower.layout.wasm.link_weights;
+    const degrees = new Int32Array(grower.layout.activeCount);
+    for (let i = 0; i < linkCount; i++) {
+        degrees[links[i * 2]]++;
+        degrees[links[i * 2 + 1]]++;
+    }
+
+    let contractedLinks = 0;
+    for (let i = 0; i < linkCount; i++) {
+        const srcParticle = links[i * 2];
+        const dstParticle = links[i * 2 + 1];
+        const src = grower.layout.particleToNode[srcParticle];
+        const dst = grower.layout.particleToNode[dstParticle];
+        const isHard = [src, dst].some(cellIdx =>
+            graph.cell.type[cellIdx] === CELL_TYPES.TISSUE &&
+            graph.cell.tissueType[cellIdx] === TISSUE_TYPES.HARD);
+        const isContracted = [src, dst].some(cellIdx => {
+            if (graph.cell.type[cellIdx] !== CELL_TYPES.TISSUE ||
+                graph.cell.tissueType[cellIdx] !== TISSUE_TYPES.MUSCLE) {
+                return false;
+            }
+            const inputNet = graph.pin.net[graph.cell.pinStart[cellIdx]];
+            return values[inputNet] === 1;
+        });
+        const stiffness = weights[i] * (degrees[srcParticle] + degrees[dstParticle]);
+        const expectedStiffness = (isHard ? 1.5 : 1) * (isContracted ? 4 : 1);
+        assert.ok(Math.abs(stiffness - expectedStiffness) < 1e-5);
+
+        if (isContracted) {
+            assert.ok(distances[i] < grower.layout.linkDistance);
+            assert.ok(distances[i] > grower.layout.linkDistance * 0.75);
+            contractedLinks++;
+        } else {
+            assert.ok(Math.abs(distances[i] - grower.layout.linkDistance) < 1e-5);
+        }
+    }
+    assert.ok(contractedLinks > 0);
+});
+
+runTest("Creature and tentacle tissue examples", () => {
+    const ast = parse(CODE);
+    const examples = [
+        ['tissue_tentacle', [1, 16]],
+        ['octopus', [8, 8]],
+        ['jellyfish', [12, 4, 8]],
+        ['muscle_grid', [8, 12]],
+        ['muscle_mesh', [8, 8]],
+        ['muscle_tube', [12, 8]],
+        ['skeletal_tree', [1, 16]]
+    ];
+
+    for (const [name, signature] of examples) {
+        const { registry, createRoot } = compileModule(ast, name, signature, true, 4);
+        const graph = createRoot();
+        runFullExpansion(graph, registry, true);
+
+        const tissues = [];
+        for (let i = 0; i < graph.cell.count; i++) {
+            if (graph.cell.active[i] === 1 && graph.cell.type[i] === CELL_TYPES.TISSUE) {
+                tissues.push(i);
+            }
+        }
+        assert.ok(tissues.length >= 4, `${name} has too few tissue nodes`);
+        assert.ok(tissues.some(i => graph.cell.tissueType[i] === TISSUE_TYPES.HARD));
+        assert.ok(tissues.some(i => graph.cell.tissueType[i] === TISSUE_TYPES.MUSCLE));
+
+        const inputValues = signature.map((width, portIdx) =>
+            new Uint8Array(width).fill(portIdx === 0 ? 1 : 0));
+        const values = evaluateSignals(graph, inputValues);
+        const contracted = tissues.filter(i => {
+            if (graph.cell.tissueType[i] !== TISSUE_TYPES.MUSCLE) return false;
+            const inputNet = graph.pin.net[graph.cell.pinStart[i]];
+            return values[inputNet] === 1;
+        });
+        assert.ok(contracted.length > 0, `${name} has no signal-driven muscles`);
+    }
 });
 
 runTest("Mock Optimizations (DCE unit test)", () => {

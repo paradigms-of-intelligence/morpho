@@ -76,6 +76,21 @@ def LUT(arg_n, lut, name=None):
     f.__name__ = name
     return f
 
+HARD = 'HARD'
+MUSCLE = 'MUSCLE'
+
+def TISSUE(kind, name=None):
+    assert kind in (HARD, MUSCLE)
+    if name is None:
+        ctx = inspect.stack()[1].code_context
+        name = ctx[0].split('=')[0].strip() if ctx else kind.title()
+    def f(x):
+        if len(x) == 0:
+            raise IndexError
+        return x
+    f.__name__ = name
+    return f
+
 def morpho(f=None, fallback=None):
     if f is None:
         return partial(morpho, fallback=fallback)
@@ -143,6 +158,8 @@ Or   = LUT(2, 0b1110)
 Xor  = LUT(2, 0b0110)
 Xor3 = LUT(3, 0b1001_0110)   # 3-input XOR (odd parity) for Sum
 Maj3 = LUT(3, 0b1110_1000)   # 3-input Majority logic for Carry Out
+Hard = TISSUE(HARD)
+Muscle = TISSUE(MUSCLE)
 
 @morpho                         # Base case cell (1-bit full adder)
 def full_adder(a, b, c_in):     # a: [1], b: [1], c_in: [1] -> sum: [1], c_out: [1]
@@ -344,6 +361,93 @@ def medusa(x, n):
     a = medusa_half(x, n)
     b = medusa_half(x, n)
     return a, b
+
+@morpho
+def tissue_demo(a, b):
+    signal = Xor(a, b)
+    frame = Hard(signal)
+    actuator = Muscle(frame)
+    return actuator
+
+@morpho
+def tentacle_tip(control, growth):
+    frame = Hard(control)
+    return Muscle(frame)
+
+@morpho(fallback=tentacle_tip)
+def tissue_tentacle(control, growth):
+    g0, g1 = SPLIT(growth)
+    frame = Hard(control)
+    joint = Muscle(frame)
+    lower = tissue_tentacle(joint, g0)
+    return tissue_tentacle(lower, g1)
+
+@morpho(fallback=tissue_tentacle)
+def tentacle_fan(control, growth):
+    linked = Or(control, CAT(control[1:], control[0]))
+    frame = Hard(linked)
+    c0, c1 = SPLIT(frame)
+    left = tentacle_fan(c0, growth)
+    right = tentacle_fan(c1, growth)
+    return CAT(left, right)
+
+@morpho
+def octopus(control, growth):
+    linked = Or(control, CAT(control[1:], control[0]))
+    body = Hard(linked)
+    arms = tentacle_fan(body, growth)
+    return body, arms
+
+@morpho
+def jellyfish(control, bell, growth):
+    canopy = tube(control, bell)
+    linked = Or(canopy, CAT(canopy[1:], canopy[0]))
+    body = Hard(linked)
+    tentacles = tentacle_fan(body, growth)
+    return body, tentacles
+
+@morpho
+def muscle_grid_base(x, y):
+    soft = Xor(x, y)
+    frame = Hard(soft)
+    joint = Muscle(frame)
+    return joint, joint
+
+@morpho
+def muscle_grid(x, y):
+    x_out, y_out = grid(x, y, grid_base=muscle_grid_base)
+    return x_out, y_out
+
+@morpho
+def muscle_mesh(x, y):
+    x_mid, y_mid = grid(x, y, grid_base=muscle_grid_base)
+    y_out, x_out = grid(y_mid, x_mid, grid_base=muscle_grid_base)
+    return x_out, y_out
+
+@morpho(fallback=0)
+def muscle_tube(control, growth):
+    g0, g1 = SPLIT(growth)
+    lower = muscle_tube(control, g0)
+    frame = Hard(lower)
+    joint = Muscle(frame)
+    loop = ring(joint)
+    return muscle_tube(loop, g1)
+
+@morpho
+def skeletal_tip(control, growth):
+    bone = Hard(control)
+    muscle = Muscle(bone)
+    return Not(muscle)
+
+@morpho(fallback=skeletal_tip)
+def skeletal_tree(control, growth):
+    g0, g1 = SPLIT(growth)
+    bone = Hard(control)
+    muscle = Muscle(bone)
+    soft = Not(muscle)
+    left = skeletal_tree(soft, g0)
+    right = skeletal_tree(soft, g1)
+    return CAT(left, right)
 
 # MORPHO_END
 #@MARK: Circuit Runner
