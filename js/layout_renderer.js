@@ -119,6 +119,12 @@ export class LayoutRenderer {
         const cy = height / 2;
         const scale = 16.0 * zoom;
 
+        // Optional 3D camera. When present, positions are projected through a
+        // perspective view-projection matrix and nodes/links are camera-facing
+        // billboards; otherwise the classic 2D orthographic path is used.
+        const cam = state.camera3D || null;
+        const IDENTITY4 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
         const uniforms = {
             transform: [cx + panX, cy + panY, scale],
             viewSize: [width, height],
@@ -128,17 +134,42 @@ export class LayoutRenderer {
             u_rotate: state.rotate ? 1.0 : 0.0,
             u_tStep: state.tStep !== undefined ? state.tStep : TIMING_CONFIG.defaultTStep,
             u_colorEdgesByDepth: state.colorEdgesByDepth !== undefined ? (state.colorEdgesByDepth ? 1.0 : 0.0) : 1.0,
+            u_is3D: cam ? 1.0 : 0.0,
+            uViewProj: cam ? cam.viewProj : IDENTITY4,
+            uCamRight: cam ? cam.right : [1, 0, 0],
+            uCamUp: cam ? cam.up : [0, 1, 0],
+            uCamPos: cam ? cam.pos : [0, 0, 1],
+            uFog: cam ? cam.fog : [1.0, 1e9],
+            uPixPerWorld: cam ? cam.pixPerWorld : 1.0,
             Blend: 's*sa+d*(1-sa)',
             Inc: `
                 #define id2xy(id) ivec2((id) & 0xff, (id) >> 8)
                 #define TIMING_PULSE_DURATION ${TIMING_CONFIG.pulseDuration}
                 #define TIMING_FADE_DURATION ${TIMING_CONFIG.fadeDuration}
+                uniform float u_is3D;
+                uniform mat4 uViewProj;
+                uniform vec3 uCamRight;
+                uniform vec3 uCamUp;
+                uniform vec3 uCamPos;
+                uniform vec2 uFog;
+                uniform float uPixPerWorld;
                 vec2 applyRotate(vec2 p) {
                     return (u_rotate > 0.0) ? vec2(-p.y, p.x) : p;
                 }
                 vec2 worldToClip(vec2 p) {
                     vec2 s = p * transform.z + transform.xy;
                     return vec2((s.x / viewSize.x) * 2.0 - 1.0, 1.0 - (s.y / viewSize.y) * 2.0);
+                }
+                // Project a world-space point to clip space (3D perspective or 2D ortho).
+                vec4 projectPoint(vec3 p) {
+                    if (u_is3D > 0.5) return uViewProj * vec4(p, 1.0);
+                    return vec4(worldToClip(applyRotate(p.xy)), 0.0, 1.0);
+                }
+                // Distance-based depth cue: dims geometry that sits far from the camera.
+                float depthFog(vec3 p) {
+                    if (u_is3D <= 0.5) return 1.0;
+                    float d = distance(p, uCamPos);
+                    return clamp((uFog.y - d) / max(uFog.y - uFog.x, 0.001), 0.28, 1.0);
                 }
                 float getPulseProgress(float t, float tStart, float dur) {
                     return (t - tStart) / dur;
@@ -153,7 +184,7 @@ export class LayoutRenderer {
 
         this.glsl({ Clear: clearColor, View: view });
 
-        if (grid) {
+        if (grid && !cam) {
             const { numVertLines, numHorizLines, fWeight, dirMask } = grid;
             const drawGridLines = {
                 ...uniforms,
@@ -196,7 +227,7 @@ export class LayoutRenderer {
         }
 
         if (linkCount > 0) {
-            const h = (state.isDynamic === true) ? (MAX_GL_LINKS * 2) / 256 : Math.ceil((linkCount * 2) / 256);
+            const h = (state.isDynamic === true) ? (MAX_GL_LINKS * 3) / 256 : Math.ceil((linkCount * 3) / 256);
             const linksTex = this.glsl({}, { data: linksData, size: [256, h], format: 'rgba32f', tag: id ? `links_${id}` : 'links' });
             this.glsl({
                 ...uniforms,
@@ -204,21 +235,38 @@ export class LayoutRenderer {
                 Grid: [linkCount],
                 View: view,
                 VP: `
-                    vec4 p01 = texelFetch(linksTex, id2xy(ID.x * 2), 0);
-                    vec4 tData = texelFetch(linksTex, id2xy(ID.x * 2 + 1), 0);
+                    vec4 p01 = texelFetch(linksTex, id2xy(ID.x * 3), 0);
+                    vec4 tData = texelFetch(linksTex, id2xy(ID.x * 3 + 1), 0);
+                    vec4 zData = texelFetch(linksTex, id2xy(ID.x * 3 + 2), 0);
                     
-                    vec2 p0 = applyRotate(p01.xy);
-                    vec2 p1 = applyRotate(p01.zw);
+                    vec3 a = vec3(p01.xy, zData.x);
+                    vec3 b = vec3(p01.zw, zData.y);
+                    vec3 mid = mix(a, b, UV.x);
+                    float linkFog = depthFog(mid);
                     
-                    vec2 dir = p1 - p0;
-                    float dist = length(dir);
-                    vec2 dp = (dist > 0.0) ? (dir / dist) : vec2(1.0, 0.0);
-                    vec2 perp = vec2(-dp.y, dp.x);
-                    
-                    float thickness = max((1.0-UV.x)*0.1, 0.5/transform.z);
-                    vec2 worldPos = mix(p0, p1, UV.x) + perp * (XY.y * thickness);
-                    
-                    VPos.xy = worldToClip(worldPos);
+                    if (u_is3D > 0.5) {
+                        vec3 seg = b - a;
+                        float segLen = length(seg);
+                        vec3 sdir = (segLen > 1e-5) ? seg / segLen : vec3(1.0, 0.0, 0.0);
+                        vec3 viewDir = normalize(mid - uCamPos);
+                        vec3 perp = cross(sdir, viewDir);
+                        float pl = length(perp);
+                        perp = (pl > 1e-5) ? perp / pl : uCamUp;
+                        float camDist = max(distance(mid, uCamPos), 0.001);
+                        float thickness = max(0.03, 0.75 * camDist / max(uPixPerWorld, 0.001));
+                        vec3 worldPos = mid + perp * (XY.y * thickness);
+                        VPos = uViewProj * vec4(worldPos, 1.0);
+                    } else {
+                        vec2 p0 = applyRotate(p01.xy);
+                        vec2 p1 = applyRotate(p01.zw);
+                        vec2 dir = p1 - p0;
+                        float dist = length(dir);
+                        vec2 dp = (dist > 0.0) ? (dir / dist) : vec2(1.0, 0.0);
+                        vec2 perp = vec2(-dp.y, dp.x);
+                        float thickness = max((1.0-UV.x)*0.1, 0.5/transform.z);
+                        vec2 worldPos = mix(p0, p1, UV.x) + perp * (XY.y * thickness);
+                        VPos.xy = worldToClip(worldPos);
+                    }
                     
                     float tDriver = tData.x * u_tStep;
                     float tTarget = tData.y * u_tStep;
@@ -236,6 +284,7 @@ export class LayoutRenderer {
                     varying float vWaveCenter = clamp(vProgress, 0.0, 1.0);
                     varying float vActivePulse = step(0.0, vProgress) * step(vProgress, 1.1) * u_simActive;
                     varying float vActiveAfter = step(0.0, vProgress) * u_simActive;
+                    varying float vFog = linkFog;
                 `,
                 FP: `
                     float distToWave = abs(vUVx - vWaveCenter);
@@ -245,7 +294,7 @@ export class LayoutRenderer {
                     float edgeBrightness = mixInitialFade(mix(0.5, 1.0, isAfterPulse));
                     float finalAlpha = mix(min(1.0, vColor.a * edgeBrightness), 1.0, wavePulse);
                     vec3 finalColor = mix(vColor.rgb * edgeBrightness, vec3(0.0, 0.8, 1.0), wavePulse);
-                    FOut = vec4(finalColor, finalAlpha);
+                    FOut = vec4(finalColor * vFog, finalAlpha * vFog);
                 `
             });
         }
@@ -264,17 +313,25 @@ export class LayoutRenderer {
                     vec4 col = texelFetch(nodesTex, id2xy(ID.x * 3 + 1), 0);
                     vec4 timeData = texelFetch(nodesTex, id2xy(ID.x * 3 + 2), 0);
                     
-                    vec2 center = applyRotate(p0.xy);
+                    vec3 center = vec3(p0.xy, col.w);
                     float radius = p0.z;
                     float charCode = timeData.y;
                     float tActivate = timeData.x * u_tStep;
                     float prog = clamp(getPulseProgress(u_simTime, tActivate, TIMING_PULSE_DURATION), 0.0, 1.0);
                     float brightness = (u_simActive > 0.0) ? mixInitialFade(mix(0.5, 1.0, prog)) : (timeData.z > 0.0 ? timeData.z : 1.0);
+                    brightness *= depthFog(center);
                     
-                    vec2 worldPos = center + XY * radius * 2.0;
-                    VPos.xy = worldToClip(worldPos);
+                    float screenRadius;
+                    if (u_is3D > 0.5) {
+                        vec3 worldPos = center + (XY.x * uCamRight + XY.y * uCamUp) * radius * 2.0;
+                        VPos = uViewProj * vec4(worldPos, 1.0);
+                        screenRadius = radius * uPixPerWorld / max(distance(center, uCamPos), 0.001);
+                    } else {
+                        vec2 worldPos = applyRotate(center.xy) + XY * radius * 2.0;
+                        VPos.xy = worldToClip(worldPos);
+                        screenRadius = radius * transform.z;
+                    }
                     
-                    float screenRadius = radius * transform.z;
                     float hasGlyph = (charCode > 0.0 && screenRadius >= 4.0) ? 1.0 : 0.0;
                     int charId = int(charCode + 0.5);
                     vec2 atlasBase = vec2(charId % 16, charId / 16) / 16.0;
@@ -301,10 +358,178 @@ export class LayoutRenderer {
                 `
             });
         }
+
+        // Propagation-loft surface: a triangle soup whose vertices are graph
+        // nodes carrying their signal arrival time. Shaded double-sided with
+        // screen-space normals; level sets of time are the propagation frontier.
+        if (cam && state.loft && state.loft.triangleCount > 0) {
+            const loft = state.loft;
+            const loftTex = this.glsl({}, {
+                data: loft.upload ? loft.data : undefined,
+                size: [256, loft.texHeight],
+                format: 'rgba32f',
+                tag: id ? `loft_${id}` : 'loft'
+            });
+            this.glsl({
+                ...uniforms,
+                loftTex,
+                u_loftOpacity: loft.opacity,
+                Grid: [loft.triangleCount],
+                View: view,
+                VP: `
+                    // Mesh [1,1] emits a 4-vertex strip; map its corners onto the
+                    // triangle's 3 vertices (the 4th collapses into a degenerate tri).
+                    int corner = (UV.x > 0.5) ? 2 : ((UV.y > 0.5) ? 1 : 0);
+                    vec4 vtx = texelFetch(loftTex, id2xy(ID.x * 3 + corner), 0);
+                    VPos = uViewProj * vec4(vtx.xyz, 1.0);
+                    varying vec3 vWorld = vtx.xyz;
+                    varying float vTime = vtx.w;
+                `,
+                FP: `
+                    void fragment() {
+                        vec3 n = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
+                        vec3 v = normalize(uCamPos - vWorld);
+                        if (dot(n, v) < 0.0) n = -n;
+                        float diff = clamp(dot(n, v) * 0.5 + 0.65, 0.0, 1.2);
+                        float fres = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.0);
+
+                        float ratio = clamp(vTime / max(u_maxDepth, 1.0), 0.0, 1.0);
+                        vec3 base = vec3(ratio, 0.898 * (1.0 - ratio), 1.0 - ratio * 0.667);
+
+                        float brightness = 1.0;
+                        float frontier = 0.0;
+                        if (u_simActive > 0.5) {
+                            float tArr = vTime * u_tStep;
+                            float lit = step(tArr, u_simTime);
+                            brightness = mixInitialFade(mix(0.4, 1.0, lit));
+                            frontier = smoothstep(0.35, 0.0, abs(tArr - u_simTime) / max(u_tStep, 0.001));
+                        }
+
+                        vec3 col = base * (0.35 + diff * brightness) + vec3(0.9, 0.95, 1.0) * fres * 0.5;
+                        col = mix(col, vec3(0.0, 0.8, 1.0), frontier);
+                        float fog = depthFog(vWorld);
+                        float alpha = clamp(u_loftOpacity * (0.3 + 0.7 * brightness) + fres * 0.3 + frontier * 0.5, 0.0, 1.0);
+                        FOut = vec4(col * fog, alpha * fog);
+                    }
+                `
+            });
+        }
+
+        if (cam && state.sdf && state.sdf.volume) {
+            const vol = state.sdf.volume;
+            const iso = state.sdf.isoDistance;
+            const cell = vol.cell;
+            // Surface hit precision, in world units. Tight enough to resolve thin
+            // shells but not so tight it stalls the march on the coarse grid.
+            const sdfEps = Math.max(cell * 0.4, iso * 0.02);
+            const volTex = this.glsl({}, {
+                data: state.sdf.upload ? vol.data : undefined,
+                size: [vol.W, vol.H],
+                format: 'r32f',
+                filter: 'nearest',
+                tag: id ? `sdfvol_${id}` : 'sdfvol'
+            });
+            this.glsl({
+                ...uniforms,
+                sdfVolTex: volTex,
+                uCamForward: cam.forward,
+                uTanHalfFov: cam.tanHalfFov,
+                uAspect: cam.aspect,
+                uSdfTMax: cam.tMax,
+                u_isoDistance: iso,
+                u_surfaceOpacity: state.sdf.opacity,
+                uSdfEps: sdfEps,
+                uVolOrigin: vol.origin,
+                uVolCell: cell,
+                uVolN: vol.N,
+                uVolTiles: vol.tiles,
+                Grid: [1],
+                View: view,
+                VP: `varying vec2 vUV = UV;`,
+                FP: `
+                    uniform int uVolN;
+                    uniform int uVolTiles;
+                    // Fetch one voxel from the tiled-slice atlas (snapshot distance field).
+                    float fetchVoxel(ivec3 c) {
+                        c = clamp(c, ivec3(0), ivec3(uVolN - 1));
+                        int ty = c.z / uVolTiles;
+                        int tx = c.z - ty * uVolTiles;
+                        ivec2 uv = ivec2(tx * uVolN + c.x, ty * uVolN + c.y);
+                        return texelFetch(sdfVolTex, uv, 0).r;
+                    }
+                    // Trilinearly sampled distance, shifted so the isosurface sits at u_isoDistance.
+                    float mapSDF(vec3 p) {
+                        vec3 vc = (p - uVolOrigin) / uVolCell;
+                        vc = clamp(vc, vec3(0.0), vec3(float(uVolN - 1) - 0.001));
+                        vec3 f = floor(vc);
+                        vec3 t = vc - f;
+                        ivec3 c = ivec3(f);
+                        float c000 = fetchVoxel(c + ivec3(0,0,0));
+                        float c100 = fetchVoxel(c + ivec3(1,0,0));
+                        float c010 = fetchVoxel(c + ivec3(0,1,0));
+                        float c110 = fetchVoxel(c + ivec3(1,1,0));
+                        float c001 = fetchVoxel(c + ivec3(0,0,1));
+                        float c101 = fetchVoxel(c + ivec3(1,0,1));
+                        float c011 = fetchVoxel(c + ivec3(0,1,1));
+                        float c111 = fetchVoxel(c + ivec3(1,1,1));
+                        float x00 = mix(c000, c100, t.x), x10 = mix(c010, c110, t.x);
+                        float x01 = mix(c001, c101, t.x), x11 = mix(c011, c111, t.x);
+                        float y0 = mix(x00, x10, t.y), y1 = mix(x01, x11, t.y);
+                        return mix(y0, y1, t.z) - u_isoDistance;
+                    }
+                    // Gradient sampled over ~1.5 cells so shading is smooth rather
+                    // than faceted per voxel (trilinear fields are only C0-continuous).
+                    vec3 calcNormal(vec3 p) {
+                        float e = uVolCell * 1.5;
+                        vec2 k = vec2(1.0, -1.0);
+                        vec3 g =
+                            k.xyy * mapSDF(p + k.xyy * e) +
+                            k.yyx * mapSDF(p + k.yyx * e) +
+                            k.yxy * mapSDF(p + k.yxy * e) +
+                            k.xxx * mapSDF(p + k.xxx * e);
+                        float gl = length(g);
+                        return (gl > 1e-5) ? g / gl : normalize(uCamPos - p);
+                    }
+                    void fragment() {
+                        vec2 ndc = vUV * 2.0 - 1.0;
+                        vec3 rd = normalize(uCamForward
+                            + ndc.x * uTanHalfFov * uAspect * uCamRight
+                            + ndc.y * uTanHalfFov * uCamUp);
+                        vec3 ro = uCamPos;
+
+                        float t = 0.0;
+                        bool hit = false;
+                        vec3 p;
+                        // Conservative sphere tracing (step * 0.8) avoids overshooting
+                        // thin shells where trilinear interpolation overestimates distance.
+                        for (int i = 0; i < 192; i++) {
+                            p = ro + rd * t;
+                            float d = mapSDF(p);
+                            if (d < uSdfEps) { hit = true; break; }
+                            t += max(d * 0.8, uSdfEps * 0.5);
+                            if (t > uSdfTMax) break;
+                        }
+                        if (!hit) { FOut = vec4(0.0); return; }
+
+                        vec3 n = calcNormal(p);
+                        vec3 v = normalize(uCamPos - p);
+                        if (dot(n, v) < 0.0) n = -n;
+                        float diff = clamp(dot(n, v) * 0.6 + 0.4, 0.0, 1.0);
+                        float fres = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.0);
+                        vec3 base = vec3(0.13, 0.55, 0.95);
+                        vec3 col = base * diff + vec3(0.4, 0.85, 1.0) * fres;
+                        float fog = depthFog(p);
+                        float alpha = clamp(u_surfaceOpacity + fres * 0.4, 0.0, 1.0) * fog;
+                        FOut = vec4(col * fog, alpha);
+                    }
+                `
+            });
+        }
     }
 }
 
-export function writeNodeSlot(buffer, index, x, y, r, opacity, rgb, delay, charCode, brightness) {
+export function writeNodeSlot(buffer, index, x, y, r, opacity, rgb, delay, charCode,
+                              brightness, z = 0.0) {
     const offset = index * 12;
     buffer[offset] = x;
     buffer[offset + 1] = y;
@@ -313,15 +538,15 @@ export function writeNodeSlot(buffer, index, x, y, r, opacity, rgb, delay, charC
     buffer[offset + 4] = rgb[0];
     buffer[offset + 5] = rgb[1];
     buffer[offset + 6] = rgb[2];
-    buffer[offset + 7] = 0.0;
+    buffer[offset + 7] = z;
     buffer[offset + 8] = delay;
     buffer[offset + 9] = charCode;
     buffer[offset + 10] = brightness;
     buffer[offset + 11] = 0.0;
 }
 
-export function writeLinkSlot(buffer, index, p0x, p0y, p1x, p1y, tDriver, tTarget, isHighlighted) {
-    const offset = index * 8;
+export function writeLinkSlot(buffer, index, p0x, p0y, p1x, p1y, tDriver, tTarget, isHighlighted, p0z = 0.0, p1z = 0.0) {
+    const offset = index * 12;
     buffer[offset] = p0x;
     buffer[offset + 1] = p0y;
     buffer[offset + 2] = p1x;
@@ -330,9 +555,14 @@ export function writeLinkSlot(buffer, index, p0x, p0y, p1x, p1y, tDriver, tTarge
     buffer[offset + 5] = tTarget;
     buffer[offset + 6] = isHighlighted;
     buffer[offset + 7] = 0.0;
+    buffer[offset + 8] = p0z;
+    buffer[offset + 9] = p1z;
+    buffer[offset + 10] = 0.0;
+    buffer[offset + 11] = 0.0;
 }
 
-export function packNodes(graph, layoutNodeR, smoothedX, smoothedY, activeCellId, activeDescendants, outBuffer) {
+export function packNodes(graph, layoutNodeR, smoothedX, smoothedY, activeCellId,
+                          activeDescendants, outBuffer, smoothedZ = null) {
     let count = 0;
     const active = graph.cell.active;
     for (let i = 0; i < graph.cell.count; i++) {
@@ -366,13 +596,15 @@ export function packNodes(graph, layoutNodeR, smoothedX, smoothedY, activeCellId
 
         const opacity = isDimmed ? 0.15 : 1.0;
         const brightness = isDimmed ? 0.35 : 1.0;
-        writeNodeSlot(outBuffer, count, smoothedX[i], smoothedY[i], pr, opacity, rgb, graph.cell.lastTime[i] || 0.0, charCode, brightness);
+        const z = smoothedZ ? smoothedZ[i] : 0.0;
+        writeNodeSlot(outBuffer, count, smoothedX[i], smoothedY[i], pr, opacity, rgb,
+            graph.cell.lastTime[i] || 0.0, charCode, brightness, z);
         count++;
     }
     return count;
 }
 
-export function packLinks(graph, smoothedX, smoothedY, activeCellId, activeDescendants, outBuffer) {
+export function packLinks(graph, smoothedX, smoothedY, activeCellId, activeDescendants, outBuffer, smoothedZ = null) {
     let count = 0;
     const active = graph.cell.active;
     for (let netIdx = 0; netIdx < graph.net.count; netIdx++) {
@@ -381,6 +613,7 @@ export function packLinks(graph, smoothedX, smoothedY, activeCellId, activeDesce
 
         const driverX = smoothedX[driver];
         const driverY = smoothedY[driver];
+        const driverZ = smoothedZ ? smoothedZ[driver] : 0.0;
         const isHighlighted = activeCellId === null || activeDescendants.has(driver) ? 1.0 : 0.0;
 
         const localIdx = netIdx - graph.cell.netStart[driver];
@@ -396,7 +629,8 @@ export function packLinks(graph, smoothedX, smoothedY, activeCellId, activeDesce
             if (count >= MAX_GL_LINKS) break;
 
             const tTarget = graph.cell.lastTime[terminal] || (tDriver + 1.0);
-            writeLinkSlot(outBuffer, count, driverX + dx, driverY + dy, smoothedX[terminal] + dx, smoothedY[terminal] + dy, tDriver, tTarget, isHighlighted);
+            const termZ = smoothedZ ? smoothedZ[terminal] : 0.0;
+            writeLinkSlot(outBuffer, count, driverX + dx, driverY + dy, smoothedX[terminal] + dx, smoothedY[terminal] + dy, tDriver, tTarget, isHighlighted, driverZ, termZ);
             count++;
         }
     }

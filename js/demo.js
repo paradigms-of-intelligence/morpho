@@ -309,6 +309,100 @@ document.getElementById('btn-reset').onclick = () => {
     resetViewer();
 };
 
+document.getElementById('btn-3d').onclick = () => {
+    if (!viewer) return;
+    viewer.set3D(!viewer.is3D);
+    document.getElementById('btn-3d').textContent = viewer.is3D ? "2D" : "3D";
+};
+
+const chkSurface = document.getElementById('chk-surface');
+const selectSurfaceStrategy = document.getElementById('select-surface-strategy');
+const rangeSurfaceDist = document.getElementById('range-surface-dist');
+const valSurfaceDist = document.getElementById('val-surface-dist');
+const rangeSurfaceOpacity = document.getElementById('range-surface-opacity');
+const valSurfaceOpacity = document.getElementById('val-surface-opacity');
+const rangeLoftBridge = document.getElementById('range-loft-bridge');
+const valLoftBridge = document.getElementById('val-loft-bridge');
+
+chkSurface.onchange = () => {
+    if (!viewer) return;
+    viewer.setSurface(chkSurface.checked);
+    // Enabling the volumetric surface forces 3D; keep the button label in sync.
+    document.getElementById('btn-3d').textContent = viewer.is3D ? "2D" : "3D";
+};
+
+// Distance, snapshot and mesh resolution only apply to the SDF strategy;
+// bridging only to the loft.
+function syncSurfaceStrategyControls() {
+    const isSdf = selectSurfaceStrategy.value === 'sdf';
+    rangeSurfaceDist.disabled = !isSdf;
+    document.getElementById('btn-surface-bake').disabled = !isSdf;
+    document.getElementById('num-surface-res').disabled = !isSdf;
+    rangeLoftBridge.disabled = isSdf;
+}
+
+selectSurfaceStrategy.onchange = () => {
+    syncSurfaceStrategyControls();
+    if (viewer) viewer.setSurfaceStrategy(selectSurfaceStrategy.value);
+};
+syncSurfaceStrategyControls();
+
+rangeSurfaceDist.oninput = () => {
+    valSurfaceDist.textContent = parseFloat(rangeSurfaceDist.value).toFixed(1);
+    if (viewer) viewer.surfaceDistance = parseFloat(rangeSurfaceDist.value);
+};
+
+rangeSurfaceOpacity.oninput = () => {
+    valSurfaceOpacity.textContent = parseFloat(rangeSurfaceOpacity.value).toFixed(2);
+    if (viewer) viewer.surfaceOpacity = parseFloat(rangeSurfaceOpacity.value);
+};
+
+rangeLoftBridge.oninput = () => {
+    valLoftBridge.textContent = rangeLoftBridge.value;
+    if (viewer) {
+        viewer.loftBridging = parseInt(rangeLoftBridge.value, 10);
+        viewer.needsTextureUpdate = true; // rebuild the loft even when paused
+    }
+};
+
+document.getElementById('btn-surface-bake').onclick = () => {
+    if (viewer) viewer.bakeSurface();
+};
+
+const btnSurfaceExport = document.getElementById('btn-surface-export');
+btnSurfaceExport.onclick = () => {
+    if (!viewer) return;
+    const res = parseInt(document.getElementById('num-surface-res').value, 10) || 96;
+    const label = btnSurfaceExport.textContent;
+    btnSurfaceExport.disabled = true;
+    btnSurfaceExport.textContent = 'Meshing…';
+    // Defer so the button state repaints before the (possibly heavy) extraction.
+    requestAnimationFrame(() => {
+        try {
+            const result = viewer.exportSurfaceMesh(res);
+            if (!result || result.triangleCount === 0) {
+                alert('No surface to export. Enable the surface and let the graph settle first.');
+                return;
+            }
+            const blob = new Blob([result.obj], { type: 'model/obj;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            const variant = viewer.surfaceStrategy === 'loft'
+                ? 'loft'
+                : `surface_d${viewer.surfaceDistance}_r${result.resolution}`;
+            link.download = `${viewer.designName}_${viewer.designInputs.join('x')}_${variant}.obj`;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            URL.revokeObjectURL(url);
+        } finally {
+            btnSurfaceExport.disabled = false;
+            btnSurfaceExport.textContent = label;
+        }
+    });
+};
+
 
 function downloadJSON(suffix, content) {
     if (!viewer || !content) return;

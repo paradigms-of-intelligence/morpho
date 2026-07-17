@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Propagation Loft Preview</title>
+    <base href="../">
+    <script src="js/swissgl.js"></script>
+    <style>
+        body { margin: 0; background: #0b0f19; }
+        #view { position: fixed; inset: 0; }
+    </style>
+</head>
+<body>
+    <div id="view"></div>
+    <script type="module">
+        import { MorphoViewer } from './js/viewer.js';
+        import { loadMorphoCode } from './js/utils.js';
+
+        const params = new URLSearchParams(location.search);
+        const design = params.get('design') || 'brent_kung_adder';
+        const inputs = (params.get('inputs') || '32,32,1').split(',').map(Number);
+        const strategy = params.get('strategy') || 'loft';
+        const bridge = params.has('bridge') ? parseInt(params.get('bridge'), 10) : undefined;
+
+        const viewer = new MorphoViewer({
+            container: document.getElementById('view'),
+            design, inputs,
+            interactive: false,
+            hover: false,
+            autoscale: true,
+            is3D: true,
+            surface: true,
+            surfaceStrategy: strategy,
+            surfaceOpacity: 0.55,
+            loftBridging: bridge
+        });
+
+        const code = await loadMorphoCode('.');
+        viewer.init(code);
+        while (viewer.stepExpand()) { /* fully expand */ }
+        if (params.get('sim') === '1') {
+            setTimeout(() => viewer.startSimulation(), 4000);
+        }
+        window.__viewer = viewer;
+    </script>
+</body>
+</html>

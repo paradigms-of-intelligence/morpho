@@ -801,6 +801,11 @@ canvas {
     min-width: 0;
 }
 
+.demo-group-column {
+    flex-direction: column;
+    align-items: stretch;
+}
+
 .demo-section label {
     font-size: 11px;
     color: #94a3b8;
