@@ -43,6 +43,13 @@ export class MorphoViewer {
         this.hover = options.hover !== undefined ? options.hover : true;
         this.method = options.method || 'bfs';
         this.autoscale = options.autoscale !== undefined ? options.autoscale : false;
+        // Glow duration in seconds (0 disables glow).
+        this.glowLife = options.glowLife ?? 0.5;
+        // Whether to automatically trigger a glow strike when new cells appear.
+        this.glowNewCells = options.glowNewCells !== false;
+        // Optional custom clock function returning seconds (defaults to internal timer).
+        this.clockFn = options.clock || null;
+        this.elapsed = 0;
         this.colorEdgesByDepth = options.colorEdgesByDepth !== undefined ? options.colorEdgesByDepth : true;
         this.userInteracted = false;
 
@@ -64,6 +71,7 @@ export class MorphoViewer {
         
         this.smoothedX = new Float32Array(0);
         this.smoothedY = new Float32Array(0);
+        this.struckAt = new Float32Array(0);
         this.initializedCount = 0;
 
         this.activeCellId = null;
@@ -401,6 +409,7 @@ export class MorphoViewer {
 
         this.smoothedX = new Float32Array(this.graph.cell.capacity);
         this.smoothedY = new Float32Array(this.graph.cell.capacity);
+        this.struckAt = new Float32Array(this.graph.cell.capacity).fill(-1e6);
         this.initializedCount = 0;
         this._legendKey = null;
 
@@ -442,6 +451,20 @@ export class MorphoViewer {
         this.userInteracted = false;
         
         if (this.code) this.init(this.code);
+    }
+
+    /** Returns the current time in seconds (external clock if provided, else internal elapsed time). */
+    get now() { return this.clockFn ? this.clockFn() : this.elapsed; }
+
+    /**
+     * Triggers a temporary glow effect on a cell.
+     * @param {number} idx - Cell index.
+     * @param {number} [at=this.now] - Scheduled start time in seconds.
+     */
+    strike(idx, at = this.now) {
+        if (this.glowLife <= 0 || idx < 0 || idx >= this.struckAt.length) return;
+        this.struckAt[idx] = at;
+        this.needsTextureUpdate = true;
     }
 
     reset() {
@@ -543,6 +566,7 @@ export class MorphoViewer {
 
         const dt = Math.min((timestamp - this.lastFrameTime) / 1000, 0.1);
         this.lastFrameTime = timestamp;
+        if (!this.clockFn) this.elapsed += dt;
 
         if (this.isAutoExpanding && this.isRunning) {
             this.expansionsPending += this.autoExpandSpeed * dt * this.graph.cell.count / 100.0;
@@ -565,16 +589,20 @@ export class MorphoViewer {
         if (this.graph.cell.capacity > this.smoothedX.length) {
             const newX = new Float32Array(this.graph.cell.capacity);
             const newY = new Float32Array(this.graph.cell.capacity);
+            const newStruck = new Float32Array(this.graph.cell.capacity).fill(-1e6);
             newX.set(this.smoothedX);
             newY.set(this.smoothedY);
+            newStruck.set(this.struckAt);
             this.smoothedX = newX;
             this.smoothedY = newY;
+            this.struckAt = newStruck;
         }
 
         if (this.initializedCount < this.graph.cell.count) {
             this._refreshDepth();
         }
         for (let i = this.initializedCount; i < this.graph.cell.count; i++) {
+            if (this.glowNewCells) this.strike(i);
             const parent = this.graph.cell.parent[i];
             if (parent !== -1 && parent < this.initializedCount) {
                 this.smoothedX[i] = this.smoothedX[parent];
@@ -650,7 +678,8 @@ export class MorphoViewer {
             this.smoothedY,
             this.activeCellId,
             this.activeDescendants,
-            this.nodesData
+            this.nodesData,
+            this.glowLife > 0 ? this.struckAt : null
         );
         this.glLinkCount = packLinks(
             this.graph,
@@ -702,6 +731,8 @@ export class MorphoViewer {
             maxDepth: this.maxDepth,
             tStep: this.tStep,
             colorEdgesByDepth: this.colorEdgesByDepth,
+            glowTime: this.now,
+            glowLife: this.glowLife,
             isDynamic: true,
             grid: { numVertLines, numHorizLines, fWeight },
             id: this.viewerId,

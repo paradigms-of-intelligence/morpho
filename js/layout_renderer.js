@@ -43,6 +43,9 @@ export const TIMING_CONFIG = {
     defaultTStep: 0.45        // seconds per topological depth step (default)
 };
 
+// How far a new cell's glow reaches, in node radii.
+const GLOW_SPREAD = 7;
+
 export const MAX_GL_NODES = 1 << 16;
 export const MAX_GL_LINKS = 1 << 18;
 
@@ -129,11 +132,14 @@ export class LayoutRenderer {
             u_rotate: state.rotate ? 1.0 : 0.0,
             u_tStep: state.tStep !== undefined ? state.tStep : TIMING_CONFIG.defaultTStep,
             u_colorEdgesByDepth: state.colorEdgesByDepth !== undefined ? (state.colorEdgesByDepth ? 1.0 : 0.0) : 1.0,
+            u_glowTime: state.glowTime !== undefined ? state.glowTime : 0.0,
+            u_glowLife: state.glowLife !== undefined ? state.glowLife : 0.0,
             Blend: 's*sa+d*(1-sa)',
             Inc: `
                 #define id2xy(id) ivec2((id) & 0xff, (id) >> 8)
                 #define TIMING_PULSE_DURATION ${TIMING_CONFIG.pulseDuration}
                 #define TIMING_FADE_DURATION ${TIMING_CONFIG.fadeDuration}
+                #define GLOW_SPREAD ${GLOW_SPREAD}.0
                 vec2 applyRotate(vec2 p) {
                     return (u_rotate > 0.0) ? vec2(-p.y, p.x) : p;
                 }
@@ -289,7 +295,7 @@ export class LayoutRenderer {
                 FP: `
                     float r = length(vXY);
                     float alpha = smoothstep(1.0, 0.85, r);
-                    
+
                     vec3 finalColor = vColor.rgb;
                     if (vHasGlyph > 0.0) {
                         vec2 uv = (vXY + vec2(1.0)) * 0.5;
@@ -301,11 +307,44 @@ export class LayoutRenderer {
                     FOut = vec4(finalColor, vColor.a * alpha);
                 `
             });
+
+            // Glow pass using additive blending over drawn nodes.
+            // Non-glowing nodes collapse to zero-size quads via step(0.0001, glow).
+            this.glsl({
+                ...uniforms,
+                nodesTex,
+                Blend: 's+d',
+                Grid: [nodeCount],
+                View: view,
+                VP: `
+                    vec4 p0 = texelFetch(nodesTex, id2xy(ID.x * 3), 0);
+                    vec4 col = texelFetch(nodesTex, id2xy(ID.x * 3 + 1), 0);
+                    float struckAt = texelFetch(nodesTex, id2xy(ID.x * 3 + 2), 0).w;
+
+                    float age = (u_glowTime - struckAt) / max(u_glowLife, 0.0001);
+                    float glow = (u_glowLife > 0.0 && age >= 0.0 && age < 1.0) ? (1.0 - age) * (1.0 - age) : 0.0;
+
+                    vec2 center = applyRotate(p0.xy);
+                    vec2 worldPos = center + XY * p0.z * GLOW_SPREAD * step(0.0001, glow);
+                    VPos.xy = worldToClip(worldPos);
+
+                    varying vec2 vXY = XY;
+                    varying vec3 vColor = col.rgb;
+                    varying float vGlow = glow;
+                `,
+                FP: `
+                    float d = dot(vXY, vXY);
+                    float taper = max(1.0 - d, 0.0);
+                    float g = exp(-d * 26.0) + exp(-d * 7.0) * 0.42 + exp(-d * 2.0) * 0.15;
+                    float level = g * taper * taper * vGlow;
+                    FOut = vec4(vColor * level, level);
+                `
+            });
         }
     }
 }
 
-export function writeNodeSlot(buffer, index, x, y, r, opacity, rgb, delay, charCode, brightness) {
+export function writeNodeSlot(buffer, index, x, y, r, opacity, rgb, delay, charCode, brightness, struckAt = -1e6) {
     const offset = index * 12;
     buffer[offset] = x;
     buffer[offset + 1] = y;
@@ -318,7 +357,7 @@ export function writeNodeSlot(buffer, index, x, y, r, opacity, rgb, delay, charC
     buffer[offset + 8] = delay;
     buffer[offset + 9] = charCode;
     buffer[offset + 10] = brightness;
-    buffer[offset + 11] = 0.0;
+    buffer[offset + 11] = struckAt;
 }
 
 export function writeLinkSlot(buffer, index, p0x, p0y, p1x, p1y, tDriver, tTarget, isHighlighted) {
@@ -333,7 +372,12 @@ export function writeLinkSlot(buffer, index, p0x, p0y, p1x, p1y, tDriver, tTarge
     buffer[offset + 7] = 0.0;
 }
 
-export function packNodes(graph, layoutNodeR, smoothedX, smoothedY, activeCellId, activeDescendants, outBuffer) {
+/**
+ * Packs node layout data into a Float32Array for GPU rendering.
+ * @param {Float32Array|null} [struckAt] - Optional per-cell timestamp when struck (seconds).
+ */
+export function packNodes(graph, layoutNodeR, smoothedX, smoothedY, activeCellId, activeDescendants,
+                          outBuffer, struckAt = null) {
     let count = 0;
     const active = graph.cell.active;
     for (let i = 0; i < graph.cell.count; i++) {
@@ -367,7 +411,7 @@ export function packNodes(graph, layoutNodeR, smoothedX, smoothedY, activeCellId
 
         const opacity = isDimmed ? 0.15 : 1.0;
         const brightness = isDimmed ? 0.35 : 1.0;
-        writeNodeSlot(outBuffer, count, smoothedX[i], smoothedY[i], pr, opacity, rgb, graph.cell.lastTime[i] || 0.0, charCode, brightness);
+        writeNodeSlot(outBuffer, count, smoothedX[i], smoothedY[i], pr, opacity, rgb, graph.cell.lastTime[i] || 0.0, charCode, brightness, struckAt ? struckAt[i] : -1e6);
         count++;
     }
     return count;
